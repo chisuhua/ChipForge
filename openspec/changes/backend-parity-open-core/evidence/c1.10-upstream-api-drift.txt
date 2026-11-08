@@ -1,0 +1,100 @@
+C1.10 —— 上游 API 漂移导致的 CH_MEM 构建阻塞：实测与收口证据
+================================================================
+
+日期: 2026-11-09
+HEAD(本仓): ada5c5d (工作区干净起点)
+上游: /workspace/project/CppHDL (symlink → build/_deps/cpphdl-build 的 source) HEAD = e03dbb9
+
+----------------------------------------------------------------
+1. 复现（修复前）
+----------------------------------------------------------------
+命令:
+  cmake --build build --target chipforge_tests_chmem -j4
+
+真实错误（全部 6 条，两个根因 × 两处模板实例化）:
+  include/cf/plugin/multi_cycle_fsm.h:47:7: error:
+    looser exception specification on overriding virtual function
+    'virtual ...FsmBase<TestState, 3>::~FsmBase() noexcept (false)'
+  .../plugin_base.h:55:11: note: overridden function is
+    'virtual constexpr cf::plugin::PluginBase::~PluginBase() noexcept'
+
+  tests/framework/test_multi_cycle_fsm.cpp:60:22: error:
+    'class chlib::ch_state_machine<TestState, 3>' has no member named 'is_built';
+    did you mean 'built'?
+  .../state_machine.h:193:10: note: declared private here   (bool built;)
+
+----------------------------------------------------------------
+2. 根因（上游 ADR-050 的两次 commit，同一系列）
+----------------------------------------------------------------
+  ① c7b0b28  refactor(chlib): 移除 ch_state_machine 的死/误导 API
+     - 删除清单里第 9 项 = `is_built()`，理由「零消费者」
+     - 判定对上游自身仓库成立；ChipForge 是消费者（此前用旧 binary 掩盖）
+  ② 524044f  feat(chlib): 状态守卫贡献 API（ADR-050 commit 2）
+     - `~ch_state_machine() noexcept(false)`（未 resolve 的贡献必须可抛异常检出）
+     - 按值持有该成员的派生类 ⇒ 隐式析构被推成 noexcept(false)
+       ⇒ 与 `PluginBase::~PluginBase() noexcept` 冲突 ⇒ 编译错误
+
+----------------------------------------------------------------
+3. 修复（本仓适配，最小改动 2 文件）
+----------------------------------------------------------------
+include/cf/plugin/multi_cycle_fsm.h
+  - ch_fsm_ 由 `ch_state_machine` 按值持有 → `std::unique_ptr<...>` 懒构造
+    （unique_ptr 析构恒 noexcept ⇒ FsmBase 析构契约不变）
+  - 与仓内既有模式一致：l1_cache_refill_fsm_chmem.h:145 / mmu_ptw_chmem.h:211
+    早已用 unique_ptr 持有；**不动 PluginBase 的 noexcept 契约**
+  - ch_fsm() / create_chmem_fsm() / state_out() 改走 accessor
+
+  语义变化（刻意，已评估）:
+  - ch_fsm() 由「返回已存在对象」变为「首个使用点懒构造」
+  - 旧行为：对象在 FsmBase 构造期创建（此时可能**尚无** elaboration context）
+  - 新行为：在 create_chmem_fsm() / mul_div create_fsm() 的 ctx_swap 之后创建
+    ⇒ 节点确定性落在正确 context 内（比旧行为更严格）
+  - 既有 3 处 CH_MEM FSM 插件均在 ctx_swap 之后调用 ch_fsm()
+    （multi_cycle_fsm 的 create_chmem_fsm / mul_div_fsm_chmem::create_fsm）
+    ⇒ 无调用点在无 context 时触发懒构造
+
+tests/framework/test_multi_cycle_fsm.cpp
+  - `REQUIRE(f.ch_fsm().is_built())` → 断言可观测产物:
+      REQUIRE(f.ch_fsm().entry_state() == TestState::IDLE);
+      REQUIRE(f.state_out().impl() != nullptr);
+
+----------------------------------------------------------------
+4. 修复后验证
+----------------------------------------------------------------
+[构建]
+  cmake --build build --target chipforge_tests_chmem -j4   → exit 0
+  cmake --build build --target chipforge_tests -j4          → exit 0
+
+[CH_MEM 全量] tools/run_catch2_with_baseline.sh ./build/bin/chipforge_tests_chmem
+  All tests passed (21339 assertions in 218 test cases)
+  failed cases(parsed) : 0 / reported failures : 0
+  baseline-known hit : 0  (两个既有 flake 条目本次均未触发)
+  RESULT: 无新回归 ✔   exit 0
+  ★ 这是当前 HEAD 下 CH_MEM 侧第一次真正可跑且全绿（此前 binary 是 Oct 30 旧产物）
+
+[CH_MEM 定向]
+  ./build/bin/chipforge_tests_chmem "[multi-cycle-fsm]"        → 6 assertions / 3 cases 全过
+  ./build/bin/chipforge_tests_chmem "[fsm],[mmu-chmem],[cache]" → 2000 assertions / 10 cases 全过
+
+[TLM 全量] tools/run_chipforge_tests.sh --no-build
+  test cases: 514 | 513 passed | 1 failed
+  baseline-known hit: 1 ['7stage_topology_from_config']   RESULT: 无新回归 ✔   exit 0
+
+[PR 门禁]
+  tools/check_plugin_portability.sh   → 13/13 通过
+  tools/verify_plugin_decision.sh     → 8/8 通过
+
+----------------------------------------------------------------
+5. 上游回执 / 未完成项
+----------------------------------------------------------------
+- 向上游 chisuhua/CppHDL 提 issue：**已提**（2026-11-09）
+  https://github.com/chisuhua/CppHDL/issues/28
+  标题：[下游反馈] ch_state_machine 的 is_built() 移除与 noexcept(false) 析构破坏跨仓下游编译
+  两条诉求：
+    ① `is_built()` 的「零消费者」判定不成立 —— ChipForge 是消费者；若无意恢复，
+       至少应在移除清单中标注「跨仓消费者需自行迁移」，或提供等价的只读查询。
+    ② `~ch_state_machine() noexcept(false)` 使「继承 noexcept 析构基类 + 按值持有」
+       无法编译；建议把「未 resolve 贡献」的检出改成非析构路径（如显式 finalize()）。
+- 未采纳「回退上游 CppHDL」：本仓 3 处 FSM 插件已按 unique_ptr 模式编写，
+  回退会连带丢失上游 ADR-050 的硬化收益（状态枚举检查 / 贡献解析检出）。
+- 若上游采纳诉求②，本仓可把 FsmBase 改回按值持有，恢复可捕获的贡献诊断。

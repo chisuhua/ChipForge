@@ -57,6 +57,10 @@ TEST_CASE("fsm_base_chmem_dsl_creates_and_builds",
   TestFsm f;
   f.set_ch_context(&ctx);
   { ch::core::ctx_swap guard(&ctx); f.create_chmem_fsm(); }
-  REQUIRE(f.ch_fsm().is_built());  // DSL select-tree 已发射
+  // 上游 ADR-050 commit 1（c7b0b28）删除了 `ch_state_machine::is_built()`
+  // （上游判为「零消费者」）⇒ 改为断言**可观测产物**：
+  //   entry state 已设置 + 状态寄存器节点已发射。
+  REQUIRE(f.ch_fsm().entry_state() == TestState::IDLE);
+  REQUIRE(f.state_out().impl() != nullptr);
 }
 #endif

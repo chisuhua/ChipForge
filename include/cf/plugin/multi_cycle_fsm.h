@@ -28,6 +28,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 
 #include "cf/plugin/capability_table.h"
@@ -77,7 +78,18 @@ class FsmBase : public cf::plugin::PluginBase {
   virtual void on_active_state(StateEnum /*current*/) {}
   virtual StateEnum next_state(StateEnum current) { return current; }
 
-  chlib::ch_state_machine<StateEnum, NStates>& ch_fsm() { return ch_fsm_; }
+  // 懒构造（首个使用点）：`ch_state_machine` 的析构是 `noexcept(false)`
+  // （上游 ADR-050 D5：未 resolve 的贡献必须可抛异常检出）⇒ **不能按值持有**
+  // ⇒ 否则 FsmBase 的隐式析构被推成 noexcept(false)，与
+  // `PluginBase::~PluginBase() noexcept` 冲突（编译错误）。
+  // `unique_ptr` 的析构恒为 noexcept ⇒ 保持 FsmBase 的析构契约不变。
+  // 与本仓既有 FSM 插件同构（l1_cache_refill_fsm_chmem / mmu_ptw_chmem 均如此）。
+  chlib::ch_state_machine<StateEnum, NStates>& ch_fsm() {
+    if (!ch_fsm_) {
+      ch_fsm_ = std::make_unique<chlib::ch_state_machine<StateEnum, NStates>>();
+    }
+    return *ch_fsm_;
+  }
   ch::core::context* ch_context() const noexcept { return ch_ctx_; }
   void set_ch_context(ch::core::context* ctx) noexcept { ch_ctx_ = ctx; }
 
@@ -93,13 +105,14 @@ class FsmBase : public cf::plugin::PluginBase {
         ch_ctx_ = new ch::core::context("multi_cycle_fsm_ctx");
       }
       ch::core::ctx_swap guard(ch_ctx_);
-      ch_fsm_.set_entry(static_cast<StateEnum>(0));  // entry 必须 enum 值 0
+      chlib::ch_state_machine<StateEnum, NStates>& sm = ch_fsm();
+      sm.set_entry(static_cast<StateEnum>(0));  // entry 必须 enum 值 0
       // 每个 state 注册 on_active → 派生类 on_active_state hook 接线 transition_when
       for (std::size_t i = 0; i < NStates; ++i) {
         const StateEnum s = static_cast<StateEnum>(i);
-        ch_fsm_.state(s).on_active([this, s]() { this->on_active_state(s); });
+        sm.state(s).on_active([this, s]() { this->on_active_state(s); });
       }
-      ch_fsm_.build();
+      sm.build();
     }
   }
 
@@ -112,11 +125,11 @@ class FsmBase : public cf::plugin::PluginBase {
   state_out() {
     create_chmem_fsm();
     ch::core::ctx_swap guard(ch_ctx_);
-    return ch_fsm_.current_state_uint();
+    return ch_fsm().current_state_uint();
   }
 
  protected:
-  chlib::ch_state_machine<StateEnum, NStates> ch_fsm_;
+  std::unique_ptr<chlib::ch_state_machine<StateEnum, NStates>> ch_fsm_;
   ch::core::context* ch_ctx_ = nullptr;
   bool ch_fsm_built_ = false;
 #endif  // CF_PLUGIN_USE_CH_MEM

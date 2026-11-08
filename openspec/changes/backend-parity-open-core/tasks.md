@@ -194,13 +194,27 @@ depends_on:
       ⇒ ★ deps 重装 ⇒ 该目录 mtime 更新 ⇒ ★ 纳入后即被判「陈旧」⇒ ★ **强制重编**
       ★ ★ 附带：★ 这也解释了为什么**干净目录构建**能暴露问题（★ 已有 build 目录用旧 binary 掩盖了它）
 
-- [ ] ★ **C1.10** ★ **上游 API 漂移导致的构建阻塞（★ 2026-11-08 实测 · 独立于 C1-①~⑥）**
+- [x] ★ **C1.10** ★ **上游 API 漂移导致的构建阻塞（★ 2026-11-08 实测 · 独立于 C1-①~⑥）**
       ★ `chlib::ch_state_machine` **不再有** `is_built()` 成员 ⇒ ★ 两处编译失败：
       ① `tests/framework/test_multi_cycle_fsm.cpp:60` ⇒ `has no member named 'is_built'`
       ② `include/cf/plugin/multi_cycle_fsm.h:47` ⇒ `looser exception specification on overriding virtual function`
       ★ ⇒ ★ **本地 `chipforge_tests_chmem` 无法重建**（★ 旧 binary 是 Oct 30 的）⇒ ★ CH_MEM 侧测试当前**跑的是旧代码**
       ★ ⇒ ★ **需要处置**（★ 适配新上游 API / 回退上游 / 上游补回兼容成员）⇒ ★ **超出 C1 范畴**（★ C1 是「假绿通道排查」）
       ⇒ ★ 登记为**独立待办**（★ 阻塞 CH_MEM 侧的一切新验证）
+      ★ ★ **已解决（2026-11-09 · 本仓适配）**：
+      根因 = 上游 ADR-050 的两次 commit（`c7b0b28` 删 `is_built()`；
+      `524044f` 给 `~ch_state_machine` 加 `noexcept(false)`）
+      ⇒ ① `FsmBase` 的 `ch_fsm_` 改 `std::unique_ptr` 懒构造（unique_ptr 析构恒 noexcept
+      ⇒ 不破坏 `PluginBase::~PluginBase() noexcept` 契约；与 `l1_cache_refill_fsm_chmem.h:145`
+      / `mmu_ptw_chmem.h:211` 既有模式一致）
+      ⇒ ② 测试改断言可观测产物（`entry_state()` + `state_out().impl() != nullptr`）
+      ★ **验证**：`chipforge_tests_chmem` **218 用例 / 21339 断言全过**（baseline-aware 无新回归）
+      · TLM 全量 513/514（1 个 baseline-known）· 门禁 13/13 + 8/8
+      · 证据 `evidence/c1.10-upstream-api-drift.txt`
+      ★ **上游回执**：已提 issue
+      https://github.com/chisuhua/CppHDL/issues/28
+      （① `is_built()` 的「零消费者」判定跨仓不成立 ② `noexcept(false)` 析构使
+      「继承 noexcept 析构基类 + 按值持有」无法编译 ⇒ 建议改非析构路径检出）
 
 - [x] ★ **C1.8** ★ ★ **第 5 个「旧产物顶替」通道：门禁失败时**不写报告** ⇒ 消费者读到残留的 PASS（★ 2026-11-08 实测抓到）
       ★ `parity_gate.py` 的 4 个 `return 2`（★ `input_invalid` / `empty_selection` / `corpus_missing_files` / `corpus_mismatch`）
